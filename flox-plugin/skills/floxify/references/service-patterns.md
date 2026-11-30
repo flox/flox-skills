@@ -35,13 +35,13 @@ on-activate = '''
       --encoding=UTF8 >&2
     pg_ctl -D "$FLOX_ENV_CACHE/postgres" \
       -o "-p $PGPORT -k $PGHOST -c listen_addresses=''" \
-      -l "$FLOX_ENV_CACHE/postgres/init.log" start
+      -l "$FLOX_ENV_CACHE/postgres-init.log" start
     for i in $(seq 50); do pg_isready -h "$PGHOST" -p "$PGPORT" -q && break; sleep 0.2; done
-    if pg_isready -h "$PGHOST" -p "$PGPORT" -q; then
-      createdb -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" "$PGDATABASE"
+    if pg_isready -h "$PGHOST" -p "$PGPORT" -q \
+      && createdb -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" "$PGDATABASE"; then
       pg_ctl -D "$FLOX_ENV_CACHE/postgres" stop -m fast
     else
-      echo "Postgres setup failed, see $FLOX_ENV_CACHE/postgres/init.log" >&2
+      echo "Postgres setup failed, see $FLOX_ENV_CACHE/postgres-init.log" >&2
       pg_ctl -D "$FLOX_ENV_CACHE/postgres" stop -m immediate >/dev/null 2>&1
       rm -rf "$FLOX_ENV_CACHE/postgres"   # so the next activate retries setup
     fi
