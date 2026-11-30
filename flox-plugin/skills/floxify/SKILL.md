@@ -121,7 +121,9 @@ DevBox wins even when Nix files are also present (DevBox drives Nix itself).
 Switch to Nix conversion mode. Read `references/conversion-modes.md`
 § Nix Conversion Mode and follow it. Don't ask first: converting the dev
 shell leaves every Nix file untouched. If the user asked for "audit only",
-run Audit Mode instead. A bare `default.nix` (no `flake.nix`/`shell.nix`)
+run Nix conversion mode but write the manifest to a temporary file instead
+of `.flox/`, run Phase 3c Step 4's verify.py on it, skip the activation
+steps, and report what the manifest would contain. A bare `default.nix` (no `flake.nix`/`shell.nix`)
 is usually a build, not a dev shell: continue to Phase 1.
 
 **If clean (.flox/ absent, no Nix files):** Continue to Phase 1.

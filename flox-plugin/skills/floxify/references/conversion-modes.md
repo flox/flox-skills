@@ -117,10 +117,15 @@ uses; frame it that way in everything you print.
 
 Run Phase 1a's detect.py command first (it supplies the `nix` block and the
 language facts). Then evaluate the dev shell to get the real package list
-and versions. Use the shell named `default` (or the only one); if
-`dev_shells` lists others, convert `default` and name the rest in the
-report. `<skill-dir>/scripts/flox.sh run -p nix` supplies Nix; no system
-Nix is needed.
+and versions. Print first:
+`Reading the Nix dev shell (nix eval)...`.
+`<skill-dir>/scripts/flox.sh run -p nix` supplies Nix; no system Nix is
+needed.
+
+For a flake, list its shells first (command below). Convert the one named
+`default`, or the only one if there's just one; name any others in the
+report. If the flake has no dev shells and a root `shell.nix` exists,
+convert the `shell.nix` instead.
 
 Pick the systems first: the Flox default set (`aarch64-darwin`,
 `aarch64-linux`, `x86_64-linux`), or the flake's own `systems = [...]` list
@@ -133,14 +138,23 @@ systems work from this machine).
 ```bash
 cd "$TARGET_DIR"
 APPLY='d: map (p: { name = p.pname or p.name; version = p.version or ""; }) (builtins.filter builtins.isAttrs (d.buildInputs ++ d.nativeBuildInputs ++ d.propagatedBuildInputs ++ d.propagatedNativeBuildInputs))'
-# flake.nix (repeat per system; the flake must be tracked by git to be visible).
-# Older flakes use `devShell.<system>` instead: if the attribute is missing, retry with that.
+# flake.nix (the flake must be tracked by git to be visible). List the shells:
 "<skill-dir>/scripts/flox.sh" run -p nix -- nix --extra-experimental-features 'nix-command flakes' \
-  eval --no-write-lock-file --json ".#devShells.<system>.default" --apply "$APPLY" > /tmp/floxify-<project-name>-nix-eval-<system>.json
-# shell.nix (one run; it has no per-system outputs):
+  eval --no-write-lock-file --json ".#devShells.<system>" --apply builtins.attrNames
+# Then, per system, with <shell> from that list. Older flakes use
+# `devShell.<system>` (no shell name) instead: if devShells is missing, retry with that.
+"<skill-dir>/scripts/flox.sh" run -p nix -- nix --extra-experimental-features 'nix-command flakes' \
+  eval --no-write-lock-file --json ".#devShells.<system>.<shell>" --apply "$APPLY" > "/tmp/floxify-<project-name>-nix-eval-<system>.json"
+# shell.nix, pinned: one run; its own pin decides the packages. `pinned`
+# describes the flake when both files exist, so for the shell.nix fallback read
+# shell.nix itself: pinned if it fetches nixpkgs at a fixed rev or uses niv.
 "<skill-dir>/scripts/flox.sh" run -p nix -- nix --extra-experimental-features 'nix-command flakes' \
   eval --impure --json --expr 'let s = import ./shell.nix; in if builtins.isFunction s then s {} else s' \
-  --apply "$APPLY" > /tmp/floxify-<project-name>-nix-eval.json
+  --apply "$APPLY" > "/tmp/floxify-<project-name>-nix-eval.json"
+# shell.nix, unpinned: per system. -I supplies nixpkgs where no channel exists.
+"<skill-dir>/scripts/flox.sh" run -p nix -- nix --extra-experimental-features 'nix-command flakes' \
+  eval --impure --json -I nixpkgs=flake:nixpkgs --expr 'let s = import ./shell.nix; in if builtins.isFunction s then s (if (builtins.functionArgs s) ? pkgs then { pkgs = import <nixpkgs> { system = "<system>"; }; } else {}) else s' \
+  --apply "$APPLY" > "/tmp/floxify-<project-name>-nix-eval-<system>.json"
 ```
 
 Then write the merged list to `/tmp/floxify-<project-name>-nix-eval.json`, one entry per
@@ -156,9 +170,9 @@ file instead, build the same list without versions, and put this line in
 the report:
 `Nix eval unavailable (<one-line reason>); converted from reading <file>, versions not checked.`
 
-A flake with no `devShells` (only `packages`) has nothing to convert here:
-continue with normal Phase 1, and say in the report that the flake's builds
-were left alone.
+A flake with no `devShells` (only `packages`) and no root `shell.nix` has
+nothing to convert here: continue with normal Phase 1, and say in the report
+that the flake's builds were left alone.
 
 ### 2. Map the dev shell to the manifest
 
