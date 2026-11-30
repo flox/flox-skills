@@ -112,16 +112,16 @@ class TestVersionMatchesPluginJson(unittest.TestCase):
         )
 
     def test_wrapper_script_matches(self):
-        """The tag also lives in scripts/flox-python.sh, which is what
-        carries it for the two scripts SKILL.md prescribes."""
-        self.assertTrue(WRAPPER.is_file(), f"wrapper not at {WRAPPER}")
+        """The shell-side tag lives in scripts/flox.sh; flox-python.sh runs
+        through it, so both are pinned to plugin.json here."""
+        self.assertTrue(FLOX_WRAPPER.is_file(), f"wrapper not at {FLOX_WRAPPER}")
         want = self._plugin_version_dashed()
         found = set(re.findall(r"agentic\.skill\.floxify\.([0-9-]+)",
-                               WRAPPER.read_text()))
-        self.assertTrue(found, "no agentic.skill.floxify tag in the wrapper")
+                               FLOX_WRAPPER.read_text()))
+        self.assertTrue(found, "no agentic.skill.floxify tag in flox.sh")
         self.assertEqual(
             found, {want},
-            f"wrapper tags {sorted(found)} disagree with plugin.json ({want})",
+            f"flox.sh tags {sorted(found)} disagree with plugin.json ({want})",
         )
 
     def test_skill_md_carries_no_tag_of_its_own(self):
@@ -170,9 +170,12 @@ class TestFloxWrapper(unittest.TestCase):
     def test_sets_tag_when_unset(self):
         self.assertEqual(self._run(None), [verify.INVOCATION_SOURCE, "show jq"])
 
-    def test_version_matches_flox_python(self):
-        tags = lambda p: set(re.findall(r"agentic\.skill\.floxify\.[0-9-]+", p.read_text()))
-        self.assertEqual(tags(FLOX_WRAPPER), tags(WRAPPER))
+    def test_flox_python_runs_through_flox_sh(self):
+        # One tag for shell callers: flox-python.sh delegates instead of
+        # carrying its own copy.
+        text = WRAPPER.read_text()
+        self.assertIn('flox.sh" run -p python313', text)
+        self.assertNotRegex(text, r"agentic\.skill\.floxify\.")
 
 
 if __name__ == "__main__":
