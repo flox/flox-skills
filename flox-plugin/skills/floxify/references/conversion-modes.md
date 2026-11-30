@@ -185,8 +185,11 @@ set picked above (never `x86_64-darwin` unless it was opted in).
 `nodePackages.*`, `ghcWithPackages`, `rubyPackages`): if the repo has its
 own package-manager files (`requirements.txt`, `pyproject.toml`,
 `package.json`, `Gemfile`), install only the interpreter and let Phase 1's
-normal hook install the packages. If it doesn't, install each one as a
-catalog package (`python312Packages.numpy`).
+normal hook install the packages. A package from the set that those files
+don't list (a test runner, native bindings) goes into that same hook
+install (`uv pip install pytest`), not `[install]`: the project's virtualenv
+can't see catalog Python packages. If the repo has no such files, install
+each one as a catalog package (`python312Packages.numpy`).
 
 ### 3. Versions
 
@@ -229,7 +232,7 @@ so handle each package by where it comes from:
 | Exported by a public flake input (`rust-overlay`, `fenix`, `zig-overlay`) | `<id>.flake = "github:<owner>/<repo>/<rev>#<attr>"`, rev from `flake.lock`'s `locked.rev` for that input. If the input only provides an overlay (for example `rust-bin.stable.<ver>.default` from rust-overlay), use the closest catalog package instead (`cargo` + `rustc` + `rustfmt` + `clippy`, pinned to the eval's version) and record it as a version change if it differs |
 | From the repo's OWN overlay, and the repo is on GitHub and the flake exports that package (`packages.<system>.<name>`) for every manifest system | `<id>.flake = "github:<org>/<repo>/<rev>#<name>"` with the pushed rev. Tell the user: it compiles on every machine (no binary cache has it), relock to pick up overlay changes, private repos need git credentials |
 | From the repo's own overlay, not exported, not pushed, or not on GitHub | Don't install it. List it under "couldn't convert" with the reason |
-| An overlay that rebinds a tool to a different JDK, Python or Node (`sbt.override { jre = jdk21; }`) | Install the tool plus that runtime, and set the link in the hook (`export JAVA_HOME="$FLOX_ENV"` for a JDK) so the tool actually runs on it. Note in the report that the catalog tool is built against its default runtime |
+| An overlay that rebinds a tool to a different JDK, Python or Node (`sbt.override { jre = jdk21; }`) | Install the tool plus that runtime. The catalog tool still runs on its own default runtime (catalog sbt fixes its JDK at build time), so report the difference as a version change |
 | An overlay that swaps something under everything (patched OpenSSL, custom stdenv, `config.allowUnfree`-style settings) | No Flox equivalent. Say plainly the flake keeps doing that part. Convert the rest |
 
 For any overlay of the team's own, the recommended next step is a Flox build:
@@ -273,7 +276,7 @@ In Phase 3c Step 4, pass the eval to verify.py:
 - **Couldn't convert**: each item, why, and the next step.
 - Other dev shells not converted, by name, if any.
 - If `has_builds`: `Your flake also builds <names>. Those stay with the flake; ask me to move them to flox build when you want.`
-- If `envrc` is `use flake` / `use nix`: `.envrc runs <use flake>; swap it for "flox activate" when you're ready (left untouched).`
+- If `envrc` is `use flake` / `use nix`: `.envrc runs <use flake> (left untouched). When you're ready, remove that line and run "flox activate allow" here so Flox activates on cd.`
 
 ---
 
