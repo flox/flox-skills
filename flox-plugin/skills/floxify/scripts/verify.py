@@ -393,6 +393,7 @@ def check_runtimes_installed(detect, manifest):
                 "runtime-not-installed",
                 f"detected runtime '{lang}' (from {', '.join(sources)}) has "
                 f"no matching [install] entry",
+                language=lang,
             ))
     return violations
 
@@ -968,11 +969,13 @@ _HOOK_SERVER_START = {
 }
 _HOOK_SERVER_STOP = {
     "postgres": re.compile(r"\bpg_ctl\b.*\bstop\b"),
-    "redis": re.compile(r"\bredis-cli\b.*\bshutdown\b"),
-    "mariadb": re.compile(r"\bmysqladmin\b.*\bshutdown\b|\bmysql\.server\s+stop\b"),
+    "redis": re.compile(r"\b(?:redis|valkey)-cli\b.*\bshutdown\b"),
+    "mariadb": re.compile(r"\b(?:mysqladmin|mariadb-admin)\b.*\bshutdown\b|\bmysql\.server\s+stop\b"),
     "mongodb": re.compile(r"\bmongod\b.*--shutdown\b|shutdownServer"),
 }
-_FUNC_DEF_RE = re.compile(r"^\s*(?:function\s+[\w-]+|[\w-]+\s*\(\s*\))")
+_FUNC_DEF_RE = re.compile(r"^\s*(?:function\s+([\w-]+)|([\w-]+)\s*\(\s*\))")
+# Server binaries run for setup or info, not to serve.
+_NOT_A_START_RE = re.compile(r"\s--(?:initialize\S*|version|help)\b")
 
 
 def _joined_lines(script):
@@ -981,36 +984,69 @@ def _joined_lines(script):
     return re.sub(r"\\\n\s*", " ", script).splitlines()
 
 
+_CALL_PREFIXES = {"then", "do", "else", "exec", "time", "!"}
+
+
+def _hook_lines_with_calls(script):
+    """Hook statements in run order, comments stripped. Function bodies are
+    skipped where defined and expanded where called, so a defined but
+    never-called helper starts nothing and a called one counts."""
+    funcs, main, name, depth = {}, [], None, 0
+    for raw in _joined_lines(script):
+        line = _strip_comment(raw)
+        m = None if name else _FUNC_DEF_RE.match(line)
+        if m:
+            name = m.group(1) or m.group(2)
+            depth = line.count("{") - line.count("}")
+            funcs[name] = [line.split("{", 1)[1]] if "{" in line else []
+            if depth <= 0 and "{" in line:
+                name = None   # one-line function
+            continue
+        if name:
+            depth += line.count("{") - line.count("}")
+            funcs[name].append(line)
+            if depth <= 0 and "}" in line:
+                name, depth = None, 0
+            continue
+        main.append(line)
+
+    def expand(lines, seen):
+        for line in lines:
+            # ${VAR} -> $VAR so the brace split below can't cut a command.
+            line = re.sub(r"\$\{(\w*)[^}]*\}", r"$\1", line)
+            for stmt in re.split(r"[;&|{}]+", line):
+                stmt = stmt.strip()
+                if not stmt:
+                    continue
+                yield stmt
+                words = stmt.split()
+                while words and words[0] in _CALL_PREFIXES:
+                    words = words[1:]
+                if words and words[0] in funcs and words[0] not in seen:
+                    yield from expand(funcs[words[0]], seen | {words[0]})
+    return expand(main, frozenset())
+
+
 def check_hook_starts_service(manifest):
     """A database started in [hook] on-activate runs on every activation.
     HARD when a [services.*] entry already runs that kind (it starts twice:
     escalating-esqueleto hung on Linux). ADVISORY otherwise (it belongs in
-    [services]). Lines inside a shell function definition are skipped: a
-    defined-but-not-called helper starts nothing."""
+    [services]). A start that a later stop undoes (seeding data) is fine.
+    Function bodies count where the function is called, not where defined."""
     script = _table(manifest, "hook").get("on-activate")
     if not isinstance(script, str):
         return []
-    found, stopped, depth = {}, set(), 0
-    for raw in _joined_lines(script):
-        line = _strip_comment(raw)
-        if depth or _FUNC_DEF_RE.match(line):
-            depth += line.count("{") - line.count("}")
-            depth = max(depth, 0)
+    pending = {}
+    for stmt in _hook_lines_with_calls(script):
+        if _ECHO_OR_PRINTF_RE.match(stmt) or _NOT_A_START_RE.search(stmt):
             continue
-        for stmt in re.split(r"[;&|]+", line):
-            stmt = stmt.strip()
-            if not stmt or _ECHO_OR_PRINTF_RE.match(stmt):
-                continue
-            for kind, rx in _HOOK_SERVER_STOP.items():
-                if rx.search(stmt):
-                    stopped.add(kind)
-            for kind, rx in _HOOK_SERVER_START.items():
-                if rx.search(stmt) and not _HOOK_SERVER_STOP[kind].search(stmt):
-                    found.setdefault(kind, stmt)
+        for kind, rx in _HOOK_SERVER_STOP.items():
+            if rx.search(stmt):
+                pending.pop(kind, None)
+            elif _HOOK_SERVER_START[kind].search(stmt):
+                pending.setdefault(kind, stmt)
     out = []
-    for kind, stmt in found.items():
-        if kind in stopped:
-            continue   # temporary start/stop to seed data: fine
+    for kind, stmt in pending.items():
         if _service_covers(manifest, kind):
             out.append(violation(
                 "hook-starts-service",
@@ -1029,39 +1065,43 @@ def check_hook_starts_service(manifest):
     return out
 
 
-_SOCKET_DIR_RES = (
-    re.compile(r"""(?:^|\s)-k\s+["']?([^\s"';]+)"""),
-    re.compile(r"""unix_socket_director(?:y|ies)\s*=\s*\\?["']?([^\s"';,]+)"""),
-)
+_SOCKET_K_RE = re.compile(r"""(?:^|[\s"'])-k\s+["']?([^\s"';]+)""")
+_SOCKET_CONF_RE = re.compile(r"""unix_socket_director(?:y|ies)\s*=\s*\\?["']?([^\s"';,]+)""")
+_PG_CMD_RE = re.compile(r"""(?:^|[\s;&|(/])(?:postgres|pg_ctl)(?=[\s"']|$)""")
 
 
 def check_socket_dirs(manifest):
     """HARD: a literal socket directory (`postgres -k /tmp/x`) that nothing
-    in the hook creates. Postgres won't create it and dies with "could not
-    create lock file"; it only works on a machine where the folder happens
-    to exist already (escalating-esqueleto, 2026-11-21). Paths built from
-    variables are skipped: their value isn't knowable here."""
-    hook = _table(manifest, "hook").get("on-activate")
-    hook = hook if isinstance(hook, str) else ""
-    texts = [hook] + [
-        str(d.get("command", "")) for d in _table(manifest, "services").values()
-        if isinstance(d, dict)
-    ]
-    # Resolve literal [vars] ($PGHOST -> /tmp/app-pg) in both the uses and
-    # the hook's mkdir, so `mkdir -p "$PGHOST"` counts as creating it.
+    in the hook or that service's command creates. Postgres won't create it
+    and dies with "could not create lock file"; it only works on a machine
+    where the folder happens to exist already (escalating-esqueleto,
+    2026-11-21). Paths built from variables are skipped: their value isn't
+    knowable here. `-k` counts only on a postgres/pg_ctl line."""
     lit = {k: v for k, v in _table(manifest, "vars").items() if isinstance(v, str) and "$" not in v}
     sub = lambda t: re.sub(r"\$\{?(\w+)\}?", lambda m: lit.get(m.group(1), m.group(0)), t)
-    hook = sub(hook)
+
+    def lines(text):
+        return [sub(_strip_comment(l)) for l in _joined_lines(text if isinstance(text, str) else "")]
+
+    hook = lines(_table(manifest, "hook").get("on-activate"))
+    texts = [hook] + [
+        lines(d.get("command")) for d in _table(manifest, "services").values()
+        if isinstance(d, dict)
+    ]
     out, seen = [], set()
     for text in texts:
-        joined = sub(" ".join(_joined_lines(text)))
-        for rx in _SOCKET_DIR_RES:
-            for path in rx.findall(joined):
+        created = "\n".join(hook + text)
+        for line in text:
+            paths = _SOCKET_CONF_RE.findall(line)
+            if _PG_CMD_RE.search(line):
+                paths += _SOCKET_K_RE.findall(line)
+            for path in paths:
                 path = path.rstrip("/")
                 if not path.startswith("/") or "$" in path or path in ("/tmp", "/var/run", "/run") or path in seen:
                     continue
                 seen.add(path)
-                if not re.search(r"\bmkdir\b[^\n]*" + re.escape(path), hook):
+                if not re.search(r"\bmkdir\b[^\n;&|]*" + re.escape(path) + r"(?=$|[\s\"'/;)])",
+                                 created, re.M):
                     out.append(violation(
                         "socket-dir-not-created",
                         f"socket directory {path} is used but never created; add "
@@ -2399,9 +2439,18 @@ def verify(detect, manifest_text, flox_bin="flox", check_catalog_live=True,
     if nix_eval is not None:
         # Nix mode: the dev shell is the source of truth. A runtime the
         # repo mentions but the dev shell leaves out is reported, not forced.
+        # A runtime the dev shell does provide stays HARD.
+        names = set()
+        for p in nix_eval:
+            if isinstance(p, dict):
+                for n in (p.get("name"), p.get("attr")):
+                    if isinstance(n, str) and n:
+                        names |= {n, n.split(".")[-1], re.sub(r"-\d.*$", "", n)}
         for v in runtime_v:
-            v["severity"] = ADVISORY
-            v["message"] += " (the Nix dev shell does not include it either; say so in the report)"
+            pattern = RUNTIME_PKG_PATTERNS.get(v.get("language"))
+            if pattern and not any(pattern.match(n) for n in names):
+                v["severity"] = ADVISORY
+                v["message"] += " (the Nix dev shell does not include it either; say so in the report)"
     violations += runtime_v
     violations += check_leaf_datastore_services(detect, manifest)
     violations += check_vars_endpoints(detect, manifest)
@@ -2485,6 +2534,11 @@ def main(argv):
             nix_eval = json.loads(Path(args.nix_eval).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             print(f"error: could not read --nix-eval: {exc}", file=sys.stderr)
+            return 2
+        if not (isinstance(nix_eval, list) and nix_eval
+                and all(isinstance(p, dict) for p in nix_eval)):
+            print("error: --nix-eval must be a non-empty JSON list of package objects",
+                  file=sys.stderr)
             return 2
 
     if args.detect_json == "-":
