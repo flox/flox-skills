@@ -3809,6 +3809,31 @@ class TestHookServerSetupHazards(unittest.TestCase):
         hook = "until pg_isready -q; do sleep 0.2; done"
         self.assertIn(("hook-unbounded-wait", "advisory"), self._v(hook))
 
+    def test_multi_line_unbounded_wait_is_advisory(self):
+        hook = "until pg_isready -q; do\n  sleep 1\ndone"
+        self.assertIn(("hook-unbounded-wait", "advisory"), self._v(hook))
+
+    def test_multi_line_bounded_wait_is_fine(self):
+        hook = "for i in $(seq 50); do\n  pg_isready -q && break\n  sleep 0.2\ndone"
+        self.assertNotIn("hook-unbounded-wait", {r[0] for r in self._v(hook)})
+        hook = "tries=0\nwhile ! pg_isready -q; do\n  tries=$((tries+1))\n  sleep 1\ndone"
+        self.assertNotIn("hook-unbounded-wait", {r[0] for r in self._v(hook)})
+
+    def test_two_loops_are_judged_separately(self):
+        hook = ("for i in $(seq 5); do sleep 1; done\n"
+                "until redis-cli ping; do\n  sleep 1\ndone")
+        self.assertIn(("hook-unbounded-wait", "advisory"), self._v(hook))
+
+    def test_done_inside_a_string_does_not_end_the_loop(self):
+        hook = ('until pg_isready -q; do\n  sleep 1\n  echo "postgres not done yet"\n'
+                '  tries=$((tries+1)); [ "$tries" -gt 30 ] && return 1\ndone')
+        self.assertNotIn("hook-unbounded-wait", {r[0] for r in self._v(hook)})
+
+    def test_nested_loop_does_not_hide_the_outer_wait(self):
+        hook = ("while true; do\n  for i in $(seq 3); do echo hi; done\n"
+                "  pg_isready -q && break\n  sleep 1\ndone")
+        self.assertIn(("hook-unbounded-wait", "advisory"), self._v(hook))
+
     def test_bounded_wait_is_fine(self):
         hook = "for i in $(seq 50); do pg_isready -q && break; sleep 0.2; done"
         self.assertNotIn("hook-unbounded-wait", {r[0] for r in self._v(hook)})

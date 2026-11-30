@@ -859,6 +859,22 @@ package can run 10+ minutes. Don't background it, poll it, or schedule a
 wake-up: in a non-interactive run the session ends and the report is never
 written.
 
+First, check the hook before it runs: a hook that waits forever hangs this
+activation before Step 4 can catch it.
+
+```bash
+"<skill-dir>/scripts/flox-python.sh" "<skill-dir>/scripts/verify.py" \
+  "$DETECT_JSON" "$TARGET_DIR/.flox/env/manifest.toml" --no-catalog
+```
+
+Fix any `hook-unbounded-wait`, `hook-starts-service` or
+`socket-dir-not-created` finding before activating, even an advisory one:
+these can hang the activation, so they are the one exception to "advisory
+notes never block". Leave the rest for Step 4. If an activation still hits
+your tool's time limit, run it once more (downloads are kept, so it
+resumes); if it times out again, stop and report the hook line it was
+waiting on. Then:
+
 ```bash
 cd "$TARGET_DIR" && "<skill-dir>/scripts/flox.sh" activate -c "echo __ok__" 2>&1
 ```

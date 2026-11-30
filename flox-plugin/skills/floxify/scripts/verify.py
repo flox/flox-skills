@@ -1112,7 +1112,8 @@ def check_socket_dirs(manifest):
     return out
 
 
-_WAIT_LOOP_RE = re.compile(r"\b(?:until|while)\b[^\n]*?;\s*do\b[^\n]*?\bsleep\b[^\n]*")
+_LOOP_WORD_RE = re.compile(r"\b(until|while|for|do|done)\b")
+_QUOTED_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 _BOUNDED_RE = re.compile(r"\bseq\b|\$\(\(|\btimeout\b|-(?:gt|lt|ge|le)\b|\bSECONDS\b|\btries\b|\battempt")
 
 
@@ -1124,13 +1125,42 @@ def check_hook_unbounded_wait(manifest):
     if not isinstance(script, str):
         return []
     out = []
-    for line in _joined_lines(script):
-        line = _strip_comment(line)
-        m = _WAIT_LOOP_RE.search(line)
-        if m and not _BOUNDED_RE.search(m.group(0)):
+    # One string, comments and quoted text blanked, so a loop split across
+    # lines is seen whole and `echo "done"` doesn't end it. Each until/while
+    # loop runs from its keyword to the `done` that closes its `do`.
+    text = "\n".join(_strip_comment(l) for l in _joined_lines(script))
+    text = _QUOTED_RE.sub('""', text)
+    words = list(_LOOP_WORD_RE.finditer(text))
+    for i, w in enumerate(words):
+        if w.group(1) not in ("until", "while"):
+            continue
+        # Track inner loops so their `seq`/`sleep` don't count for this one.
+        depth, end, kw, inner, inner_start = 0, None, w.start(), [], 0
+        for nxt in words[i + 1:]:
+            g = nxt.group(1)
+            if g in ("until", "while", "for"):
+                kw = nxt.start()
+            elif g == "do":
+                depth += 1
+                if depth == 2:
+                    inner_start = kw
+            elif g == "done":
+                depth -= 1
+                if depth == 1:
+                    inner.append((inner_start, nxt.end()))
+                elif depth == 0:
+                    end = nxt.end()
+                    break
+        if end is None:
+            continue
+        loop = text[w.start():end]
+        for a, b in reversed(inner):
+            loop = loop[:a - w.start()] + loop[b - w.start():]
+        if re.search(r"\bsleep\b", loop) and not _BOUNDED_RE.search(loop):
+            head = " ".join(loop.split())
             out.append(violation(
                 "hook-unbounded-wait",
-                f"wait loop with no limit (`{_truncate(m.group(0).strip())}`): if the "
+                f"wait loop with no limit (`{_truncate(head)}`): if the "
                 f"service never comes up, activation hangs. Bound it "
                 f"(`for i in $(seq 50); do ... && break; sleep 0.2; done`).",
                 severity=ADVISORY,
