@@ -122,10 +122,12 @@ and versions. Use the shell named `default` (or the only one); if
 report. `<skill-dir>/scripts/flox.sh run -p nix` supplies Nix; no system
 Nix is needed.
 
-Pick the systems first: the flake's own (`eachDefaultSystem` means all four,
-an explicit `systems = [...]` list means those, restricted to the four Flox
-supports), or for `shell.nix` the four Flox defaults. Evaluate once per
-system (evaluation does not build, so other systems work from this machine).
+Pick the systems first: the Flox default set (`aarch64-darwin`,
+`aarch64-linux`, `x86_64-linux`), or the flake's own `systems = [...]` list
+if it names fewer of those. Add `x86_64-darwin` only under SKILL.md's Intel
+Mac opt-in rule, never because `eachDefaultSystem` or an old example
+includes it. Evaluate once per system (evaluation does not build, so other
+systems work from this machine).
 `APPLY` is the same for both kinds:
 
 ```bash
@@ -165,10 +167,10 @@ were left alone.
 | `packages` / `buildInputs` / `nativeBuildInputs` | `[install]`, same nixpkgs attribute name as `pkg-path` |
 | `inputsFrom = [ x ]` | expand: x's build inputs are in the eval list; install them too |
 | `${pkgs.X}` used inside `shellHook`, env values, or `writeShellScriptBin` helpers | `[install]` too. The eval does not list these (they aren't in `packages`), so read them from the file. In the hook, replace `${pkgs.X}/bin/tool` with plain `tool` |
-| `writeShellScriptBin "name" ''...''` helpers in `packages` (`pg-start`, `db-reset`) | a shell function of the same name in `[profile] common`, so the developer keeps the command |
+| `writeShellScriptBin "name" ''...''` helpers in `packages` (`pg-start`, `db-reset`) | a shell function of the same name in both `[profile] bash` and `[profile] zsh` (not `common`, which fish also sources), with `exit` changed to `return`. Report them as shell functions: fish users don't get them, and scripts or Makefiles that called them need updating |
 | `shellHook` | `[hook] on-activate`. Keep commands that set up the project; drop `echo` banners and anything that re-enters Nix (`nix develop`, `nix-shell`) |
 | Literal env attrs (`FOO = "bar";`, `env = { ... }`) | `[vars]`. A computed value (`"${pkgs.foo}/lib"`) goes in the hook as `export FOO="$FLOX_ENV/lib"` |
-| `eachDefaultSystem` / `systems = [...]` | `[options] systems`, restricted to the four Flox systems |
+| `eachDefaultSystem` / `systems = [...]` | Nothing, unless the flake supports fewer than the three default systems: then `[options] systems` lists those |
 | Postgres / Redis / MySQL started by hand in `shellHook` | `[services]`, using `references/service-patterns.md`. Only setup stays in the hook (initdb, a temporary start/stop to seed data). Copy that pattern's three rules: `mkdir -p` every socket/data dir first, bound every wait, clean up a failed setup |
 
 Only explicitly declared env vars convert. Variables Nix setup hooks set on
@@ -176,7 +178,8 @@ their own (`PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, `NIX_CFLAGS_COMPILE`) are
 not copied; Flox sets its own.
 
 A package that appears only on some systems' evals gets
-`systems = [...]` on its `[install]` entry.
+`systems = [...]` on its `[install]` entry, listing only systems from the
+set picked above (never `x86_64-darwin` unless it was opted in).
 
 **Language package sets** (`python3.withPackages (ps: [...])`,
 `nodePackages.*`, `ghcWithPackages`, `rubyPackages`): if the repo has its
@@ -265,8 +268,8 @@ In Phase 3c Step 4, pass the eval to verify.py:
   `postgresql: kept 14 (flake.nix); .devcontainer and fly.toml use 16. Switch to postgresql_16 to match.`
   This is in addition to **Version changes**, not instead: a patch change
   from the eval (14.13 → 14.17) still goes there too.
-- **Systems**: if `[options] systems` leaves out a system the flake supports
-  (for example `x86_64-darwin`), say which and why.
+- **Systems**: if the flake supports a system the environment leaves out
+  (usually `x86_64-darwin`), say which and why.
 - **Couldn't convert**: each item, why, and the next step.
 - Other dev shells not converted, by name, if any.
 - If `has_builds`: `Your flake also builds <names>. Those stay with the flake; ask me to move them to flox build when you want.`
