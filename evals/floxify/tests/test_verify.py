@@ -910,6 +910,9 @@ LEMMY_DATABASE_URL = "postgres://lemmy:password@localhost:5432/lemmy"
 PGHOST = "/tmp/lemmy-postgres"
 PGPORT = "5432"
 
+[hook]
+on-activate = 'mkdir -p "$PGHOST"'
+
 [services.postgres]
 command = "postgres -k /tmp/lemmy-postgres"
 '''
@@ -1015,6 +1018,9 @@ on-activate = """
         manifest = '''
 [vars]
 PGHOST = "/tmp/myapp-postgres"
+
+[hook]
+on-activate = "mkdir -p /tmp/myapp-postgres"
 
 [services.postgres]
 command = "postgres -k /tmp/myapp-postgres"
@@ -3585,6 +3591,301 @@ postgresql.pkg-path = "postgresql_15"
         rules = {x["rule"] for x in v}
         self.assertIn("leaf-datastore-not-served", rules)
 
+
+
+class TestNixCoverage(unittest.TestCase):
+    """Advisory: every package from the Nix dev-shell eval is installed,
+    or the agent must list it under "couldn't convert" in the report."""
+
+    MANIFEST = (
+        'version = 1\n[install]\n'
+        'python.pkg-path = "python312"\n'
+        'node.pkg-path = "nodejs_20"\n'
+        'numpy.pkg-path = "python312Packages.numpy"\n'
+        'rust.flake = "github:oxalica/rust-overlay/abc#rust-bin"\n'
+    )
+
+    def _check(self, pkgs, manifest=None):
+        m, _ = verify_mod.parse_manifest(manifest or self.MANIFEST)
+        return verify_mod.check_nix_coverage(pkgs, m)
+
+    def test_all_covered(self):
+        pkgs = [{"name": "python3", "version": "3.12.8", "attr": "python312"},
+                {"name": "nodejs", "version": "20.18.1"},
+                {"name": "numpy", "version": "2.1", "attr": "python312Packages.numpy"},
+                {"name": "rust-bin", "version": "1.83.0", "attr": "rust-bin"}]
+        self.assertEqual(self._check(pkgs), [])
+
+    def test_missing_package_is_advisory_and_named(self):
+        v = self._check([{"name": "ripgrep", "version": "14.1.1"}])
+        self.assertEqual(len(v), 1)
+        self.assertEqual(v[0]["severity"], verify_mod.ADVISORY)
+        self.assertEqual(v[0]["rule"], "nix-package-not-installed")
+        self.assertIn("ripgrep", v[0]["message"])
+        self.assertIn("couldn't convert", v[0]["message"])
+
+    def test_versioned_name_is_not_a_false_match(self):
+        # python3 must not be satisfied by an unrelated "python3Packages.foo".
+        m = 'version = 1\n[install]\nfoo.pkg-path = "python3Packages.foo"\n'
+        self.assertEqual(len(self._check([{"name": "python3", "version": "3.12"}], m)), 1)
+
+    def test_nested_attr_counts_as_runtime(self):
+        detect = {"runtimes": [{"language": "elixir", "source": "mix.exs"}]}
+        m, _ = verify_mod.parse_manifest(
+            'version = 1\n[install]\nelixir.pkg-path = "beam27Packages.elixir_1_17"\n')
+        self.assertEqual(verify_mod.check_runtimes_installed(detect, m), [])
+
+    def test_runtime_outside_dev_shell_is_advisory_in_nix_mode(self):
+        detect = {"runtimes": [{"language": "rust", "source": "rust-toolchain.toml"}]}
+        man = 'version = 1\n[install]\nnode.pkg-path = "nodejs_23"\n'
+        hard = verify(detect, man, check_catalog_live=False)
+        nix = verify(detect, man, check_catalog_live=False,
+                     nix_eval=[{"name": "nodejs", "version": "23.1.0"}])
+        rule = lambda r: [x["severity"] for x in r["violations"] if x["rule"] == "runtime-not-installed"]
+        self.assertEqual(rule(hard), [verify_mod.HARD])
+        self.assertEqual(rule(nix), [verify_mod.ADVISORY])
+
+    def test_runtime_in_dev_shell_stays_hard_in_nix_mode(self):
+        # The dev shell has Python; a manifest that drops it must not pass.
+        detect = {"runtimes": [{"language": "python", "source": "pyproject.toml"}]}
+        man = 'version = 1\n[install]\njq.pkg-path = "jq"\n'
+        for pkg in ({"name": "python3", "version": "3.12.8", "attr": "python312"},
+                    {"name": "python3-3.12.8-env", "version": ""}):
+            r = verify(detect, man, check_catalog_live=False, nix_eval=[pkg])
+            sev = [x["severity"] for x in r["violations"] if x["rule"] == "runtime-not-installed"]
+            self.assertEqual(sev, [verify_mod.HARD], pkg)
+
+    def test_malformed_nix_eval_file_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "detect.json").write_text("{}")
+            (d / "m.toml").write_text('version = 1\n[install]\njq.pkg-path = "jq"\n')
+            for bad in ("[]", '{"packages": []}', '["jq"]'):
+                (d / "nix.json").write_text(bad)
+                code = verify_mod.main(["verify.py", str(d / "detect.json"), str(d / "m.toml"),
+                                        "--no-catalog", "--nix-eval", str(d / "nix.json")])
+                self.assertEqual(code, 2, bad)
+
+    def test_verify_without_nix_eval_is_unchanged(self):
+        r1 = verify({}, self.MANIFEST, check_catalog_live=False)
+        r2 = verify({}, self.MANIFEST, check_catalog_live=False, nix_eval=None)
+        self.assertEqual(r1, r2)
+
+    def test_verify_with_nix_eval_adds_advisory(self):
+        r = verify({}, self.MANIFEST, check_catalog_live=False,
+                   nix_eval=[{"name": "ripgrep", "version": "14"}])
+        rules = [x["rule"] for x in r["violations"]]
+        self.assertIn("nix-package-not-installed", rules)
+
+
+class TestHookStartsServer(unittest.TestCase):
+    """A database started in on-activate AND run by [services] starts twice
+    (escalating-esqueleto, 2026-11-21: activation hung on Linux)."""
+
+    SVC = '[services.postgres]\ncommand = "postgres -D $PGDATA"\n'
+
+    def _rules(self, hook, services=""):
+        m = f"[hook]\non-activate = \'\'\'\n{hook}\n\'\'\'\n{services}"
+        return {(x["rule"], x["severity"]) for x in _violations({}, m)}
+
+    def test_pg_ctl_start_with_service_is_hard(self):
+        self.assertIn(("hook-starts-service", "hard"),
+                      self._rules('pg_ctl -D "$PGDATA" -l log start', self.SVC))
+
+    def test_backgrounded_postgres_with_service_is_hard(self):
+        self.assertIn(("hook-starts-service", "hard"),
+                      self._rules('postgres -D "$PGDATA" &', self.SVC))
+
+    def test_redis_server_with_service_is_hard(self):
+        svc = '[services.redis]\ncommand = "redis-server --port 6379"\n'
+        self.assertIn(("hook-starts-service", "hard"),
+                      self._rules("redis-server --daemonize yes", svc))
+
+    def test_start_without_service_is_advisory(self):
+        self.assertEqual({r for r in self._rules('pg_ctl -D "$PGDATA" start') if r[0] == "hook-starts-service"},
+                         {("hook-starts-service", "advisory")})
+
+    def test_initdb_and_createdb_are_fine(self):
+        hook = 'if [ ! -d "$PGDATA" ]; then initdb -D "$PGDATA"; fi\ncreatedb app || true'
+        self.assertNotIn("hook-starts-service", {r[0] for r in self._rules(hook, self.SVC)})
+
+    def test_pg_ctl_status_and_stop_are_fine(self):
+        self.assertNotIn("hook-starts-service",
+                         {r[0] for r in self._rules('pg_ctl -D "$PGDATA" status || true', self.SVC)})
+
+    def test_function_definition_is_not_a_start(self):
+        hook = 'pg_start() {\n  pg_ctl -D "$PGDATA" start\n}'
+        self.assertNotIn("hook-starts-service", {r[0] for r in self._rules(hook, self.SVC)})
+
+    def test_comment_is_not_a_start(self):
+        self.assertNotIn("hook-starts-service",
+                         {r[0] for r in self._rules("# run: pg_ctl start", self.SVC)})
+
+
+class TestHookStartsServerEdgeCases(unittest.TestCase):
+    """PR #121 review: setup/info invocations are not starts, stops must
+    follow starts, and called functions count."""
+
+    PG = '[services.postgres]\ncommand = "postgres -D $PGDATA"\n'
+    MYSQL = '[services.mysql]\ncommand = "mysqld --datadir=$D"\n'
+    REDIS = '[services.redis]\ncommand = "redis-server"\n'
+
+    def _hard(self, hook, services):
+        m = f"[hook]\non-activate = \'\'\'\n{hook}\n\'\'\'\n{services}"
+        return ("hook-starts-service", "hard") in {
+            (x["rule"], x["severity"]) for x in _violations({}, m)}
+
+    def test_mysqld_initialize_is_setup(self):
+        self.assertFalse(self._hard('mysqld --initialize-insecure --datadir="$D"', self.MYSQL))
+
+    def test_version_flag_is_not_a_start(self):
+        self.assertFalse(self._hard("redis-server --version", self.REDIS))
+
+    def test_valkey_start_then_cli_shutdown_is_fine(self):
+        self.assertFalse(self._hard("valkey-server --daemonize yes\nvalkey-cli shutdown", self.REDIS))
+
+    def test_mariadb_admin_shutdown_is_a_stop(self):
+        self.assertFalse(self._hard("mariadbd --datadir=$D &\nmariadb-admin shutdown", self.MYSQL))
+
+    def test_stop_before_start_does_not_excuse_it(self):
+        self.assertTrue(self._hard('pg_ctl -D "$PGDATA" stop\npg_ctl -D "$PGDATA" start', self.PG))
+
+    def test_called_function_with_brace_on_next_line_counts(self):
+        hook = 'pg_up()\n{\n  pg_ctl -D "$PGDATA" start\n}\npg_up'
+        self.assertTrue(self._hard(hook, self.PG))
+
+    def test_called_one_line_function_counts(self):
+        self.assertTrue(self._hard('pg_up() { pg_ctl -D "$PGDATA" start; }\npg_up', self.PG))
+
+    def test_braced_var_does_not_split_a_command(self):
+        self.assertTrue(self._hard('pg_ctl -D "${PGDATA}" -l log start', self.PG))
+        self.assertFalse(self._hard('pg_ctl -D "$PGDATA" start\ncreatedb app\n'
+                                    'pg_ctl -D "${PGDATA}" stop', self.PG))
+
+    def test_function_called_mid_line_counts(self):
+        for call in ("pg_up;", "if [ -d x ]; then pg_up; fi", "cd . && pg_up"):
+            self.assertTrue(self._hard(f'pg_up() {{ pg_ctl -D "$PGDATA" start; }}\n{call}', self.PG), call)
+
+    def test_function_name_as_argument_is_not_a_call(self):
+        hook = 'start() { echo starting; }\npg_ctl -D "$PGDATA" -l log start'
+        self.assertTrue(self._hard(hook, self.PG))
+
+    def test_uncalled_function_with_brace_on_next_line_is_fine(self):
+        self.assertFalse(self._hard('pg_up()\n{\n  pg_ctl -D "$PGDATA" start\n}', self.PG))
+
+
+class TestHookServerSetupHazards(unittest.TestCase):
+    """escalating-esqueleto, 2026-11-21: the hook and service put the socket
+    in /tmp/<name>-postgres, nothing created it, Postgres died, and an
+    unbounded `until pg_isready` loop hung activation forever on Linux."""
+
+    SVC = '[services.postgres]\ncommand = "postgres -D $PGDATA -k /tmp/app-pg"\n'
+
+    def _v(self, hook, services=""):
+        m = f"[hook]\non-activate = \'\'\'\n{hook}\n\'\'\'\n{services}"
+        return {(x["rule"], x["severity"]) for x in _violations({}, m)}
+
+    def test_continued_start_line_is_seen(self):
+        hook = 'pg_ctl -D "$PGDATA" \\\n  -l log start'
+        self.assertIn(("hook-starts-service", "hard"), self._v(hook, self.SVC))
+
+    def test_temporary_start_then_stop_for_seeding_is_fine(self):
+        hook = ('mkdir -p /tmp/app-pg\npg_ctl -D "$PGDATA" -l log start\n'
+                'psql -f seed.sql\npg_ctl -D "$PGDATA" stop -m fast')
+        self.assertNotIn("hook-starts-service", {r[0] for r in self._v(hook, self.SVC)})
+
+    def test_socket_dir_never_created_is_hard(self):
+        self.assertIn(("socket-dir-not-created", "hard"), self._v("initdb -D \"$PGDATA\"", self.SVC))
+
+    def test_socket_dir_created_is_fine(self):
+        self.assertNotIn("socket-dir-not-created",
+                         {r[0] for r in self._v('mkdir -p "/tmp/app-pg"', self.SVC)})
+
+    def test_socket_dir_under_flox_cache_is_fine(self):
+        svc = '[services.postgres]\ncommand = "postgres -D $PGDATA -k $FLOX_ENV_CACHE/pg"\n'
+        self.assertNotIn("socket-dir-not-created", {r[0] for r in self._v("true", svc)})
+
+    def test_unbounded_wait_is_advisory(self):
+        hook = "until pg_isready -q; do sleep 0.2; done"
+        self.assertIn(("hook-unbounded-wait", "advisory"), self._v(hook))
+
+    def test_multi_line_unbounded_wait_is_advisory(self):
+        hook = "until pg_isready -q; do\n  sleep 1\ndone"
+        self.assertIn(("hook-unbounded-wait", "advisory"), self._v(hook))
+
+    def test_multi_line_bounded_wait_is_fine(self):
+        hook = "for i in $(seq 50); do\n  pg_isready -q && break\n  sleep 0.2\ndone"
+        self.assertNotIn("hook-unbounded-wait", {r[0] for r in self._v(hook)})
+        hook = "tries=0\nwhile ! pg_isready -q; do\n  tries=$((tries+1))\n  sleep 1\ndone"
+        self.assertNotIn("hook-unbounded-wait", {r[0] for r in self._v(hook)})
+
+    def test_two_loops_are_judged_separately(self):
+        hook = ("for i in $(seq 5); do sleep 1; done\n"
+                "until redis-cli ping; do\n  sleep 1\ndone")
+        self.assertIn(("hook-unbounded-wait", "advisory"), self._v(hook))
+
+    def test_done_inside_a_string_does_not_end_the_loop(self):
+        hook = ('until pg_isready -q; do\n  sleep 1\n  echo "postgres not done yet"\n'
+                '  tries=$((tries+1)); [ "$tries" -gt 30 ] && return 1\ndone')
+        self.assertNotIn("hook-unbounded-wait", {r[0] for r in self._v(hook)})
+
+    def test_nested_loop_does_not_hide_the_outer_wait(self):
+        hook = ("while true; do\n  for i in $(seq 3); do echo hi; done\n"
+                "  pg_isready -q && break\n  sleep 1\ndone")
+        self.assertIn(("hook-unbounded-wait", "advisory"), self._v(hook))
+
+    def test_bounded_wait_is_fine(self):
+        hook = "for i in $(seq 50); do pg_isready -q && break; sleep 0.2; done"
+        self.assertNotIn("hook-unbounded-wait", {r[0] for r in self._v(hook)})
+
+
+class TestSocketDirEdgeCases(unittest.TestCase):
+    """PR #121 review: mkdir in the service command counts, -k only on a
+    postgres line, comments don't count, and paths match exactly."""
+
+    def _fires(self, hook, command="postgres -D $PGDATA -k /tmp/app-pg"):
+        m = (f"[hook]\non-activate = \'\'\'\n{hook}\n\'\'\'\n"
+             f"[services.postgres]\ncommand = \'{command}\'\n")
+        return "socket-dir-not-created" in {x["rule"] for x in _violations({}, m)}
+
+    def test_mkdir_in_service_command_counts(self):
+        self.assertFalse(self._fires("true", "mkdir -p /tmp/app-pg && exec postgres -k /tmp/app-pg"))
+
+    def test_k_flag_of_another_tool_is_ignored(self):
+        self.assertFalse(self._fires("xz -d -k /opt/seed/db.sql.xz", "postgres -D $PGDATA"))
+
+    def test_commented_mkdir_does_not_count(self):
+        self.assertTrue(self._fires("# mkdir -p /tmp/app-pg"))
+
+    def test_longer_path_does_not_count(self):
+        self.assertTrue(self._fires("mkdir -p /tmp/app-pg2"))
+
+    def test_other_mkdir_on_the_command_line_does_not_count(self):
+        self.assertTrue(self._fires("true", 'mkdir -p "$PGDATA" && exec postgres -D "$PGDATA" -k /tmp/never-made'))
+
+    def test_postgres_in_a_path_is_not_a_postgres_command(self):
+        self.assertFalse(self._fires("xz -d -k /opt/postgres/db.sql.xz", "postgres -D $PGDATA"))
+
+    def test_k_inside_quoted_pg_ctl_options_is_seen(self):
+        self.assertTrue(self._fires('pg_ctl -D "$PGDATA" -o "-k /tmp/x" start', "postgres -D $PGDATA"))
+
+    def test_quoted_postgres_binary_is_seen(self):
+        self.assertTrue(self._fires("true", '"$PGBIN/postgres" -D x -k /tmp/never2'))
+
+    def test_mkdir_of_subdir_counts(self):
+        self.assertFalse(self._fires("mkdir -p /tmp/app-pg/run"))
+
+
+class TestSocketDirResolvesVars(unittest.TestCase):
+    def test_mkdir_of_var_counts(self):
+        m = ('[vars]\nPGHOST = "/tmp/app-pg"\n[hook]\non-activate = \'mkdir -p "$PGHOST"\'\n'
+             '[services.postgres]\ncommand = "postgres -k /tmp/app-pg"\n')
+        self.assertNotIn("socket-dir-not-created", {x["rule"] for x in _violations({}, m)})
+
+    def test_use_via_var_without_mkdir_fires(self):
+        m = ('[vars]\nPGHOST = "/tmp/app-pg"\n'
+             '[services.postgres]\ncommand = \'postgres -k "$PGHOST"\'\n')
+        self.assertIn("socket-dir-not-created", {x["rule"] for x in _violations({}, m)})
 
 if __name__ == "__main__":
     unittest.main()

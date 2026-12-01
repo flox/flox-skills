@@ -377,6 +377,8 @@ def check_runtimes_installed(detect, manifest):
     install = _table(manifest, "install")
     pkg_paths = {_pkg_path_str(d) for d in install.values() if isinstance(d, dict)}
     pkg_paths.discard(None)
+    # nested attrs count by their last segment (beam27Packages.elixir_1_17)
+    pkg_paths |= {pp.split(".")[-1] for pp in pkg_paths}
 
     runtimes = _facts_list(detect, "runtimes")
     languages = {r["language"] for r in runtimes if r.get("language")}
@@ -391,6 +393,7 @@ def check_runtimes_installed(detect, manifest):
                 "runtime-not-installed",
                 f"detected runtime '{lang}' (from {', '.join(sources)}) has "
                 f"no matching [install] entry",
+                language=lang,
             ))
     return violations
 
@@ -953,6 +956,216 @@ def _hook_statements(manifest):
             if not stmt or _ECHO_OR_PRINTF_RE.match(stmt):
                 continue
             yield stmt
+
+
+# A server process started in on-activate: kind -> start-command pattern.
+# Setup (initdb, createdb, pg_ctl status/stop) is fine in a hook; starting
+# the server is the service's job.
+_HOOK_SERVER_START = {
+    "postgres": re.compile(r"\bpg_ctl\b.*\bstart\b|\bpg_ctl\b.*\brestart\b|(?:^|/|\s)postgres\s+-D\b"),
+    "redis": re.compile(r"(?:^|/|\s)(?:redis|valkey)-server\b"),
+    "mariadb": re.compile(r"(?:^|/|\s)(?:mysqld(?:_safe)?|mariadbd(?:-safe)?)\b|\bmysql\.server\s+start\b"),
+    "mongodb": re.compile(r"(?:^|/|\s)mongod\b"),
+}
+_HOOK_SERVER_STOP = {
+    "postgres": re.compile(r"\bpg_ctl\b.*\bstop\b"),
+    "redis": re.compile(r"\b(?:redis|valkey)-cli\b.*\bshutdown\b"),
+    "mariadb": re.compile(r"\b(?:mysqladmin|mariadb-admin)\b.*\bshutdown\b|\bmysql\.server\s+stop\b"),
+    "mongodb": re.compile(r"\bmongod\b.*--shutdown\b|shutdownServer"),
+}
+_FUNC_DEF_RE = re.compile(r"^\s*(?:function\s+([\w-]+)|([\w-]+)\s*\(\s*\))")
+# Server binaries run for setup or info, not to serve.
+_NOT_A_START_RE = re.compile(r"\s--(?:initialize\S*|version|help)\b")
+
+
+def _joined_lines(script):
+    """Script lines with backslash-newline continuations joined, so a
+    command split over several lines is seen as one."""
+    return re.sub(r"\\\n\s*", " ", script).splitlines()
+
+
+_CALL_PREFIXES = {"then", "do", "else", "exec", "time", "!"}
+
+
+def _hook_lines_with_calls(script):
+    """Hook statements in run order, comments stripped. Function bodies are
+    skipped where defined and expanded where called, so a defined but
+    never-called helper starts nothing and a called one counts."""
+    funcs, main, name, depth = {}, [], None, 0
+    for raw in _joined_lines(script):
+        line = _strip_comment(raw)
+        m = None if name else _FUNC_DEF_RE.match(line)
+        if m:
+            name = m.group(1) or m.group(2)
+            depth = line.count("{") - line.count("}")
+            funcs[name] = [line.split("{", 1)[1]] if "{" in line else []
+            if depth <= 0 and "{" in line:
+                name = None   # one-line function
+            continue
+        if name:
+            depth += line.count("{") - line.count("}")
+            funcs[name].append(line)
+            if depth <= 0 and "}" in line:
+                name, depth = None, 0
+            continue
+        main.append(line)
+
+    def expand(lines, seen):
+        for line in lines:
+            # ${VAR} -> $VAR so the brace split below can't cut a command.
+            line = re.sub(r"\$\{(\w*)[^}]*\}", r"$\1", line)
+            for stmt in re.split(r"[;&|{}]+", line):
+                stmt = stmt.strip()
+                if not stmt:
+                    continue
+                yield stmt
+                words = stmt.split()
+                while words and words[0] in _CALL_PREFIXES:
+                    words = words[1:]
+                if words and words[0] in funcs and words[0] not in seen:
+                    yield from expand(funcs[words[0]], seen | {words[0]})
+    return expand(main, frozenset())
+
+
+def check_hook_starts_service(manifest):
+    """A database started in [hook] on-activate runs on every activation.
+    HARD when a [services.*] entry already runs that kind (it starts twice:
+    escalating-esqueleto hung on Linux). ADVISORY otherwise (it belongs in
+    [services]). A start that a later stop undoes (seeding data) is fine.
+    Function bodies count where the function is called, not where defined."""
+    script = _table(manifest, "hook").get("on-activate")
+    if not isinstance(script, str):
+        return []
+    pending = {}
+    for stmt in _hook_lines_with_calls(script):
+        if _ECHO_OR_PRINTF_RE.match(stmt) or _NOT_A_START_RE.search(stmt):
+            continue
+        for kind, rx in _HOOK_SERVER_STOP.items():
+            if rx.search(stmt):
+                pending.pop(kind, None)
+            elif _HOOK_SERVER_START[kind].search(stmt):
+                pending.setdefault(kind, stmt)
+    out = []
+    for kind, stmt in pending.items():
+        if _service_covers(manifest, kind):
+            out.append(violation(
+                "hook-starts-service",
+                f"[hook] on-activate starts {kind} (`{_truncate(stmt)}`) and a "
+                f"[services.*] entry also runs it, so it starts twice. Keep setup "
+                f"(initdb, createdb) in the hook; leave starting to [services].",
+                kind=kind,
+            ))
+        else:
+            out.append(violation(
+                "hook-starts-service",
+                f"[hook] on-activate starts {kind} (`{_truncate(stmt)}`) on every "
+                f"activation. Move it to a [services.{kind}] entry.",
+                severity=ADVISORY, kind=kind,
+            ))
+    return out
+
+
+_SOCKET_K_RE = re.compile(r"""(?:^|[\s"'])-k\s+["']?([^\s"';]+)""")
+_SOCKET_CONF_RE = re.compile(r"""unix_socket_director(?:y|ies)\s*=\s*\\?["']?([^\s"';,]+)""")
+_PG_CMD_RE = re.compile(r"""(?:^|[\s;&|(/])(?:postgres|pg_ctl)(?=[\s"']|$)""")
+
+
+def check_socket_dirs(manifest):
+    """HARD: a literal socket directory (`postgres -k /tmp/x`) that nothing
+    in the hook or that service's command creates. Postgres won't create it
+    and dies with "could not create lock file"; it only works on a machine
+    where the folder happens to exist already (escalating-esqueleto,
+    2026-11-21). Paths built from variables are skipped: their value isn't
+    knowable here. `-k` counts only on a postgres/pg_ctl line."""
+    lit = {k: v for k, v in _table(manifest, "vars").items() if isinstance(v, str) and "$" not in v}
+    sub = lambda t: re.sub(r"\$\{?(\w+)\}?", lambda m: lit.get(m.group(1), m.group(0)), t)
+
+    def lines(text):
+        return [sub(_strip_comment(l)) for l in _joined_lines(text if isinstance(text, str) else "")]
+
+    hook = lines(_table(manifest, "hook").get("on-activate"))
+    texts = [hook] + [
+        lines(d.get("command")) for d in _table(manifest, "services").values()
+        if isinstance(d, dict)
+    ]
+    out, seen = [], set()
+    for text in texts:
+        created = "\n".join(hook + text)
+        for line in text:
+            paths = _SOCKET_CONF_RE.findall(line)
+            if _PG_CMD_RE.search(line):
+                paths += _SOCKET_K_RE.findall(line)
+            for path in paths:
+                path = path.rstrip("/")
+                if not path.startswith("/") or "$" in path or path in ("/tmp", "/var/run", "/run") or path in seen:
+                    continue
+                seen.add(path)
+                if not re.search(r"\bmkdir\b[^\n;&|]*" + re.escape(path) + r"(?=$|[\s\"'/;)])",
+                                 created, re.M):
+                    out.append(violation(
+                        "socket-dir-not-created",
+                        f"socket directory {path} is used but never created; add "
+                        f"`mkdir -p {path}` to the hook before anything uses it, or put "
+                        f"the socket under $FLOX_ENV_CACHE.",
+                        path=path,
+                    ))
+    return out
+
+
+_LOOP_WORD_RE = re.compile(r"\b(until|while|for|do|done)\b")
+_QUOTED_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+_BOUNDED_RE = re.compile(r"\bseq\b|\$\(\(|\btimeout\b|-(?:gt|lt|ge|le)\b|\bSECONDS\b|\btries\b|\battempt")
+
+
+def check_hook_unbounded_wait(manifest):
+    """ADVISORY: a wait loop (`until pg_isready; do sleep 1; done`) with no
+    limit hangs activation forever when the thing it waits for never comes
+    up. Give it a counter or a timeout, then fail with a message."""
+    script = _table(manifest, "hook").get("on-activate")
+    if not isinstance(script, str):
+        return []
+    out = []
+    # One string, comments and quoted text blanked, so a loop split across
+    # lines is seen whole and `echo "done"` doesn't end it. Each until/while
+    # loop runs from its keyword to the `done` that closes its `do`.
+    text = "\n".join(_strip_comment(l) for l in _joined_lines(script))
+    text = _QUOTED_RE.sub('""', text)
+    words = list(_LOOP_WORD_RE.finditer(text))
+    for i, w in enumerate(words):
+        if w.group(1) not in ("until", "while"):
+            continue
+        # Track inner loops so their `seq`/`sleep` don't count for this one.
+        depth, end, kw, inner, inner_start = 0, None, w.start(), [], 0
+        for nxt in words[i + 1:]:
+            g = nxt.group(1)
+            if g in ("until", "while", "for"):
+                kw = nxt.start()
+            elif g == "do":
+                depth += 1
+                if depth == 2:
+                    inner_start = kw
+            elif g == "done":
+                depth -= 1
+                if depth == 1:
+                    inner.append((inner_start, nxt.end()))
+                elif depth == 0:
+                    end = nxt.end()
+                    break
+        if end is None:
+            continue
+        loop = text[w.start():end]
+        for a, b in reversed(inner):
+            loop = loop[:a - w.start()] + loop[b - w.start():]
+        if re.search(r"\bsleep\b", loop) and not _BOUNDED_RE.search(loop):
+            head = " ".join(loop.split())
+            out.append(violation(
+                "hook-unbounded-wait",
+                f"wait loop with no limit (`{_truncate(head)}`): if the "
+                f"service never comes up, activation hangs. Bound it "
+                f"(`for i in $(seq 50); do ... && break; sleep 0.2; done`).",
+                severity=ADVISORY,
+            ))
+    return out
 
 
 def check_hook_no_mutation(manifest):
@@ -2169,8 +2382,53 @@ def check_group_fragmentation(manifest):
 # orchestration
 # ---------------------------------------------------------------------------
 
+def _nix_base(name):
+    """`python312` / `python3` -> `python`, `nodejs_20` -> `nodejs`."""
+    return re.sub(r"[-_.]?[0-9][0-9_.]*$", "", name or "")
+
+
+def check_nix_coverage(nix_pkgs, manifest):
+    """ADVISORY: every package the Nix dev-shell eval reports is installed.
+
+    `nix_pkgs` is the eval output floxify's Nix Conversion Mode writes:
+    `[{"name": pname, "version": v, "attr": optional attr from the file}]`.
+    A package can be installed by pkg-path or by a flake ref (`...#attr`);
+    it is covered when the attr, the last pkg-path segment, or the name
+    with its version suffix stripped matches. Anything uncovered is not
+    wrong on its own (some packages have no Flox equivalent), but the
+    report must say so, which is what the message asks for.
+    """
+    targets = set()
+    for iid, desc in (_table(manifest, "install") or {}).items():
+        targets.add(iid)
+        pp = _pkg_path_str(desc)
+        if pp:
+            targets.add(pp)
+            targets.add(pp.split(".")[-1])
+        flake = desc.get("flake") if isinstance(desc, dict) else None
+        if isinstance(flake, str) and "#" in flake:
+            targets.add(flake.rsplit("#", 1)[1])
+    bases = {_nix_base(t) for t in targets if "." not in t}
+    out = []
+    for pkg in nix_pkgs or []:
+        if not isinstance(pkg, dict):
+            continue
+        name, attr = pkg.get("name") or "", pkg.get("attr") or ""
+        if attr in targets or name in targets or (name and _nix_base(name) in bases):
+            continue
+        label = attr or name
+        out.append(violation(
+            "nix-package-not-installed",
+            f"Nix dev shell provides {label} {pkg.get('version') or ''}".rstrip()
+            + " but [install] has no match; install it, or list it under "
+            "\"couldn't convert\" in the report with the reason.",
+            severity=ADVISORY, package=label,
+        ))
+    return out
+
+
 def verify(detect, manifest_text, flox_bin="flox", check_catalog_live=True,
-          catalog_timeout=30):
+          catalog_timeout=30, nix_eval=None):
     """Run every check. Returns {"violations": [...], "catalog_checked": bool,
     "catalog_unknown": [...]}.
 
@@ -2207,12 +2465,31 @@ def verify(detect, manifest_text, flox_bin="flox", check_catalog_live=True,
     violations += check_malformed_sections(manifest)
     violations += check_malformed_pkg_paths(manifest)
     violations += check_malformed_detect_facts(detect)
-    violations += check_runtimes_installed(detect, manifest)
+    runtime_v = check_runtimes_installed(detect, manifest)
+    if nix_eval is not None:
+        # Nix mode: the dev shell is the source of truth. A runtime the
+        # repo mentions but the dev shell leaves out is reported, not forced.
+        # A runtime the dev shell does provide stays HARD.
+        names = set()
+        for p in nix_eval:
+            if isinstance(p, dict):
+                for n in (p.get("name"), p.get("attr")):
+                    if isinstance(n, str) and n:
+                        names |= {n, n.split(".")[-1], re.sub(r"-\d.*$", "", n)}
+        for v in runtime_v:
+            pattern = RUNTIME_PKG_PATTERNS.get(v.get("language"))
+            if pattern and not any(pattern.match(n) for n in names):
+                v["severity"] = ADVISORY
+                v["message"] += " (the Nix dev shell does not include it either; say so in the report)"
+    violations += runtime_v
     violations += check_leaf_datastore_services(detect, manifest)
     violations += check_vars_endpoints(detect, manifest)
     violations += check_vars_literal(manifest)
     violations += check_hook_no_mutation(manifest)
     violations += check_hook_network(manifest)
+    violations += check_hook_starts_service(manifest)
+    violations += check_socket_dirs(manifest)
+    violations += check_hook_unbounded_wait(manifest)
     catalog_violations, catalog_checked, catalog_unknown = check_catalog(
         manifest, flox_bin=flox_bin, live=check_catalog_live, timeout=catalog_timeout,
     )
@@ -2220,6 +2497,8 @@ def verify(detect, manifest_text, flox_bin="flox", check_catalog_live=True,
     violations += check_outputs_heuristic(detect, manifest)
     violations += check_native_group_coherence(detect, manifest)
     violations += check_group_fragmentation(manifest)
+    if nix_eval is not None:
+        violations += check_nix_coverage(nix_eval, manifest)
 
     return {
         "violations": violations,
@@ -2275,7 +2554,22 @@ def main(argv):
     ap.add_argument("--no-catalog", action="store_true",
                     help="skip live `flox show` catalog checks")
     ap.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    ap.add_argument("--nix-eval", metavar="PATH",
+                    help="Nix dev-shell eval JSON from Nix Conversion Mode")
     args = ap.parse_args(argv[1:])
+
+    nix_eval = None
+    if args.nix_eval:
+        try:
+            nix_eval = json.loads(Path(args.nix_eval).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"error: could not read --nix-eval: {exc}", file=sys.stderr)
+            return 2
+        if not (isinstance(nix_eval, list) and nix_eval
+                and all(isinstance(p, dict) for p in nix_eval)):
+            print("error: --nix-eval must be a non-empty JSON list of package objects",
+                  file=sys.stderr)
+            return 2
 
     if args.detect_json == "-":
         detect_text = sys.stdin.read()
@@ -2298,7 +2592,7 @@ def main(argv):
     manifest_text = manifest_path.read_text(encoding="utf-8")
 
     result = verify(detect, manifest_text, flox_bin=args.flox_bin,
-                    check_catalog_live=not args.no_catalog)
+                    check_catalog_live=not args.no_catalog, nix_eval=nix_eval)
 
     if args.json:
         print(json.dumps({**result, "_meta": {"disclaimer": DISCLAIMER}}, indent=2))
