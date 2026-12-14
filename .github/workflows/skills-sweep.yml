@@ -1,0 +1,223 @@
+name: skills-sweep
+
+# Weekly sweep for skills drift (AI-1436). Skills go stale when flox changes,
+# not when the skill changes, so once a week this:
+#
+#   1. gather  lists the PRs merged in the watched repos
+#              (.github/skills-sweep/repos.txt) with `gh`
+#   2. judge   asks Claude which of them make a skill line wrong
+#   3. drift   runs evals/drift/check.py against the newest stable flox
+#   4. post    validates the results and posts ONE Slack message
+#
+# SECURITY. This repo is public and flox/flox takes outside PRs, so every PR
+# title, body and diff is untrusted. The rules this file keeps:
+#   - The whole workflow has `contents: read` and nothing else.
+#   - PR data is fetched by a script into files. Claude reads those files with
+#     Read, Grep and Glob only: no Bash, no Write or Edit, no web, no MCP.
+#   - The judge job holds only the Anthropic key. The Slack webhook lives only
+#     in the post job, which runs no model and executes no PR content.
+#   - Claude answers through --json-schema structured output. The post job
+#     checks it with jq against a fixed shape and against the PRs actually
+#     fetched, escapes it, and builds the PR links itself.
+#   - Every `${{ }}` reaches `run:` through `env:`. Every action is pinned by
+#     full commit SHA.
+#
+# Manual run: Actions > skills-sweep > Run workflow. Set post_to_slack=false
+# to print the message in the log without posting it.
+
+on:
+  schedule:
+    # Mondays 08:00 UTC, so the week's results are waiting at the start of it.
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Look back this many days (1 to 31)"
+        type: number
+        default: 7
+      post_to_slack:
+        description: "Post to Slack. Off prints the message in the log only."
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skills-sweep
+  cancel-in-progress: false
+
+jobs:
+  gather:
+    name: List merged PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      total: ${{ steps.gather.outputs.total }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: List merged PRs in the watched repos
+        id: gather
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DAYS: ${{ inputs.days || 7 }}
+          OUT_DIR: ${{ runner.temp }}/sweep
+        run: |
+          .github/skills-sweep/gather.sh
+          echo "total=$(jq '.prs | length' "$OUT_DIR/index.json")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sweep-prs
+          path: ${{ runner.temp }}/sweep/
+          if-no-files-found: error
+          retention-days: 14
+
+  judge:
+    name: Judge PRs against the skills
+    needs: gather
+    if: needs.gather.outputs.total != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: sweep-prs
+          path: sweep-data
+
+      # Read-only by construction. --tools limits the built-in tools Claude
+      # can see to Read, Grep and Glob, --disallowedTools backs that up, and
+      # --strict-mcp-config ignores any .mcp.json. In agent mode with no
+      # mcp__ tools allowed, the action adds no GitHub MCP servers. The
+      # action insists on a GitHub token; it gets the job's read-only one.
+      - name: Judge the merged PRs
+        id: judge
+        uses: anthropics/claude-code-action@12531344451323133b0493233c759991ac61da12 # v1.0.174
+        with:
+          anthropic_api_key: ${{ secrets.MANAGED_SKILLS_ANTHROPIC_API_KEY }}
+          github_token: ${{ github.token }}
+          display_report: "false"
+          show_full_output: "false"
+          prompt: |
+            PR_DIR is sweep-data. Read .github/skills-sweep/prompt.md and follow it exactly.
+          claude_args: |
+            --model opus
+            --tools Read,Grep,Glob
+            --allowedTools Read,Grep,Glob
+            --disallowedTools Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task
+            --strict-mcp-config
+            --setting-sources user
+            --json-schema '{"type":"object","additionalProperties":false,"required":["prs_reviewed","flagged"],"properties":{"prs_reviewed":{"type":"integer","minimum":0},"flagged":{"type":"array","maxItems":25,"items":{"type":"object","additionalProperties":false,"required":["repo","pr","skill_file","line","why"],"properties":{"repo":{"type":"string"},"pr":{"type":"integer"},"skill_file":{"type":"string"},"line":{"type":"integer","minimum":1},"why":{"type":"string","maxLength":400}}}}}}'
+
+      # The findings go to a file untouched. Validation happens in the post
+      # job, the only place they are read.
+      - name: Save the findings
+        env:
+          FINDINGS: ${{ steps.judge.outputs.structured_output }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/findings"
+          printf '%s' "$FINDINGS" > "$RUNNER_TEMP/findings/findings.json"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sweep-findings
+          path: ${{ runner.temp }}/findings/findings.json
+          if-no-files-found: error
+          retention-days: 14
+
+  drift:
+    name: Drift check on latest flox
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Latest stable flox: the action's default channel, no version pinned.
+      - name: Install flox
+        uses: flox/install-flox-action@5bb9eaaffbeaa699a8251a1ae21ecf4c8e0e37d4 # v2.7.0
+
+      # check.py is stdlib Python and only calls `flox <cmd> --help`, so it
+      # needs no FloxHub login and no activation of this repo's environment.
+      # A drift finding (exit 1) is a result to report, not a job failure.
+      - name: Run the drift checker
+        env:
+          FLOX_DISABLE_METRICS: "true"
+        run: |
+          out="$RUNNER_TEMP/drift"
+          mkdir -p "$out"
+          flox --version > "$out/flox-version" 2>&1 || true
+          set +e
+          python3 evals/drift/check.py --suggest > "$out/check.txt" 2>&1
+          echo "$?" > "$out/exit-code"
+          set -e
+          cat "$out/check.txt"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sweep-drift
+          path: ${{ runner.temp }}/drift/
+          if-no-files-found: error
+          retention-days: 14
+
+  post:
+    name: Post to Slack
+    needs: [gather, judge, drift]
+    # Post even when a job failed, so a broken week is visible too.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          name: sweep-prs
+          path: ${{ runner.temp }}/sweep
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.judge.result == 'success'
+        continue-on-error: true
+        with:
+          name: sweep-findings
+          path: ${{ runner.temp }}/sweep
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          name: sweep-drift
+          path: ${{ runner.temp }}/drift
+
+      - name: Build the message
+        env:
+          SWEEP_DIR: ${{ runner.temp }}/sweep
+          DRIFT_DIR: ${{ runner.temp }}/drift
+          JUDGE_OUTCOME: ${{ needs.judge.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          .github/skills-sweep/build-message.sh > "$RUNNER_TEMP/message.txt"
+          cat "$RUNNER_TEMP/message.txt"
+
+      - name: Post to Slack
+        if: github.event_name == 'schedule' || inputs.post_to_slack
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SKILLS_DRIFT_SLACK_WEBHOOK }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK" ]; then
+            echo "::error::secret SKILLS_DRIFT_SLACK_WEBHOOK is not set"
+            exit 1
+          fi
+          jq -n --rawfile text "$RUNNER_TEMP/message.txt" '{text: $text}' |
+            curl -fsS --retry 3 -X POST -H 'Content-Type: application/json' \
+              --data-binary @- "$SLACK_WEBHOOK"
