@@ -89,3 +89,34 @@ directions.
 
 `tests/test_check.py` asserts that every shipped quote still resolves, so a
 claim that drifts from its skill fails the offline suite with no flox needed.
+
+## Weekly sweep
+
+The checker and the hook only run when someone edits a skill. Flox changes
+without touching the skills, so a weekly job looks for that side too
+(`.github/workflows/skills-sweep.yml`, AI-1436). Every Monday at 08:00 UTC
+it:
+
+1. lists the PRs merged in the last 7 days in the repos in
+   `.github/skills-sweep/repos.txt`: flox/flox, flox/docs,
+   flox/install-flox-action and agent-stacks/agent-pkgs
+2. asks Claude which of them make a skill line wrong
+   (prompt: `.github/skills-sweep/prompt.md`)
+3. runs `check.py` against the latest stable flox
+4. posts one message to the Slack channel behind the
+   `SKILLS_DRIFT_SLACK_WEBHOOK` secret. A quiet week says "nothing to update"
+   with the counts checked.
+
+PR text is untrusted, since flox/flox takes outside PRs. Claude gets Read,
+Grep and Glob only, answers in a fixed JSON shape, and the post step checks
+that answer with jq before it builds the message. The workflow's header
+comment lists the rules.
+
+**Run it by hand.** Actions > skills-sweep > Run workflow. `days` sets the
+look-back (1 to 31). Turn `post_to_slack` off to print the message in the
+log without posting it.
+
+**Add a repo.** Add `owner/repo` to `.github/skills-sweep/repos.txt`. A public
+repo needs nothing else. A private one (floxhub, agent-stacks-cli) needs a
+token that can read it: add it as a secret and pass it as `GH_TOKEN` in the
+gather step in place of `github.token`. The judge never sees that token.
