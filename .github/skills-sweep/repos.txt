@@ -1,0 +1,8 @@
+# Repos the weekly skills sweep watches. One owner/repo per line.
+# Public repos only: the workflow reads them with its own GITHUB_TOKEN.
+# A private repo (floxhub, agent-stacks-cli) needs a read token first.
+# See evals/drift/README.md, "Weekly sweep".
+flox/flox
+flox/docs
+flox/install-flox-action
+agent-stacks/agent-pkgs
