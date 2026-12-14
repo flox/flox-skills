@@ -108,8 +108,10 @@ it:
    with the counts checked.
 
 PR text is untrusted, since flox/flox takes outside PRs. Claude gets Read,
-Grep and Glob only, answers in a fixed JSON shape, and the post step checks
-that answer with jq before it builds the message. The workflow's header
+Grep and Glob only, scoped to the workspace, and answers in a fixed JSON
+shape. `.github/skills-sweep/validate.sh` checks that answer and filters each
+reason to plain words before it leaves the judge job, and again before
+posting. The reason goes to Slack as plain text. The workflow's header
 comment lists the rules.
 
 **Run it by hand.** Actions > skills-sweep > Run workflow. `days` sets the

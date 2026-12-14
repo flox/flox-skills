@@ -71,6 +71,8 @@ Return the structured output, nothing else:
     `flox-plugin/skills/flox/SKILL.md`
   - `line`: the 1-based line in that file that is now wrong
   - `why`: one plain sentence under 200 characters saying what changed and
-    what the line should say now. No links, no markdown.
+    what the line should say now. Use only words, numbers and basic
+    punctuation. A filter drops links, @ names, paths, dotted names such as
+    `manifest.toml`, and long tokens, so write "the manifest" instead.
 
 An empty `flagged` list is a good answer when nothing is wrong.

@@ -16,9 +16,12 @@ name: skills-sweep
 #     Read, Grep and Glob only: no Bash, no Write or Edit, no web, no MCP.
 #   - The judge job holds only the Anthropic key. The Slack webhook lives only
 #     in the post job, which runs no model and executes no PR content.
-#   - Claude answers through --json-schema structured output. The post job
-#     checks it with jq against a fixed shape and against the PRs actually
-#     fetched, escapes it, and builds the PR links itself.
+#   - Claude's reads are limited to the workspace (dontAsk plus path rules),
+#     with .git, /proc, $HOME dotfiles and RUNNER_TEMP denied.
+#   - Claude answers through --json-schema structured output. The judge job
+#     validates and redacts it (validate.sh) before uploading anything, and
+#     uploads only the redacted file, kept for 1 day. The post job validates
+#     it again, sends `why` as Slack plain_text, and builds every link.
 #   - Every `${{ }}` reaches `run:` through `env:`. Every action is pinned by
 #     full commit SHA.
 #
@@ -74,7 +77,7 @@ jobs:
           name: sweep-prs
           path: ${{ runner.temp }}/sweep/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
   judge:
     name: Judge PRs against the skills
@@ -92,11 +95,21 @@ jobs:
           name: sweep-prs
           path: sweep-data
 
-      # Read-only by construction. --tools limits the built-in tools Claude
-      # can see to Read, Grep and Glob, --disallowedTools backs that up, and
-      # --strict-mcp-config ignores any .mcp.json. In agent mode with no
-      # mcp__ tools allowed, the action adds no GitHub MCP servers. The
-      # action insists on a GitHub token; it gets the job's read-only one.
+      # Read-only by construction, and reads are scoped to the workspace.
+      #   --tools        the only built-in tools Claude can see are Read,
+      #                  Grep and Glob; --disallowedTools backs that up.
+      #   dontAsk        any tool use not pre-approved is denied, which
+      #                  denies every read outside the workspace: /proc,
+      #                  $HOME, RUNNER_TEMP (the action's own files).
+      #   deny rules     also name those paths, plus .git (the action puts
+      #                  its token in .git/config). Deny always wins.
+      #   allow rules    sweep-data, the skills and the prompt. Inside the
+      #                  workspace Claude Code still lets the read-only tools
+      #                  see the rest of this public checkout.
+      # The `settings` input is written to ~/.claude/settings.json, which
+      # --setting-sources user loads. --strict-mcp-config ignores .mcp.json,
+      # and in agent mode with no mcp__ tools the action adds no MCP servers.
+      # The action insists on a GitHub token; it gets the job's read-only one.
       - name: Judge the merged PRs
         id: judge
         uses: anthropics/claude-code-action@12531344451323133b0493233c759991ac61da12 # v1.0.174
@@ -107,30 +120,62 @@ jobs:
           show_full_output: "false"
           prompt: |
             PR_DIR is sweep-data. Read .github/skills-sweep/prompt.md and follow it exactly.
+          settings: |
+            {
+              "permissions": {
+                "defaultMode": "dontAsk",
+                "allow": [
+                  "Read(./sweep-data/**)",
+                  "Read(./flox-plugin/skills/**)",
+                  "Read(./.github/skills-sweep/prompt.md)"
+                ],
+                "deny": [
+                  "Read(./.git/**)",
+                  "Read(//proc/**)",
+                  "Read(//sys/**)",
+                  "Read(//dev/**)",
+                  "Read(//etc/**)",
+                  "Read(//tmp/**)",
+                  "Read(//var/**)",
+                  "Read(//run/**)",
+                  "Read(//home/runner/work/_temp/**)",
+                  "Read(~/.*)",
+                  "Read(~/.*/**)"
+                ]
+              }
+            }
           claude_args: |
             --model opus
+            --permission-mode dontAsk
             --tools Read,Grep,Glob
-            --allowedTools Read,Grep,Glob
             --disallowedTools Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task
             --strict-mcp-config
             --setting-sources user
             --json-schema '{"type":"object","additionalProperties":false,"required":["prs_reviewed","flagged"],"properties":{"prs_reviewed":{"type":"integer","minimum":0},"flagged":{"type":"array","maxItems":25,"items":{"type":"object","additionalProperties":false,"required":["repo","pr","skill_file","line","why"],"properties":{"repo":{"type":"string"},"pr":{"type":"integer"},"skill_file":{"type":"string"},"line":{"type":"integer","minimum":1},"why":{"type":"string","maxLength":400}}}}}}'
 
-      # The findings go to a file untouched. Validation happens in the post
-      # job, the only place they are read.
-      - name: Save the findings
+      # Validate and redact BEFORE anything leaves this job. The raw answer
+      # is read from the action's execution file (a path, so it never shows
+      # up in the step's logged env) into RUNNER_TEMP, which is never
+      # uploaded. Only validate.sh's output is uploaded. If validation
+      # fails, nothing is uploaded and the job fails.
+      - name: Validate and redact the findings
         env:
-          FINDINGS: ${{ steps.judge.outputs.structured_output }}
+          EXECUTION_FILE: ${{ steps.judge.outputs.execution_file }}
         run: |
+          raw="$RUNNER_TEMP/raw-findings.json"
           mkdir -p "$RUNNER_TEMP/findings"
-          printf '%s' "$FINDINGS" > "$RUNNER_TEMP/findings/findings.json"
+          jq '[.[] | select(.type == "result")] | last | .structured_output' \
+            "$EXECUTION_FILE" > "$raw"
+          .github/skills-sweep/validate.sh "$raw" sweep-data/index.json \
+            "$RUNNER_TEMP/findings/findings.json"
+          rm -f "$raw"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sweep-findings
           path: ${{ runner.temp }}/findings/findings.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
 
   drift:
     name: Drift check on latest flox
@@ -166,7 +211,7 @@ jobs:
           name: sweep-drift
           path: ${{ runner.temp }}/drift/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
   post:
     name: Post to Slack
@@ -206,8 +251,8 @@ jobs:
           JUDGE_OUTCOME: ${{ needs.judge.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          .github/skills-sweep/build-message.sh > "$RUNNER_TEMP/message.txt"
-          cat "$RUNNER_TEMP/message.txt"
+          .github/skills-sweep/build-message.sh > "$RUNNER_TEMP/payload.json"
+          jq . "$RUNNER_TEMP/payload.json"
 
       - name: Post to Slack
         if: github.event_name == 'schedule' || inputs.post_to_slack
@@ -218,6 +263,5 @@ jobs:
             echo "::error::secret SKILLS_DRIFT_SLACK_WEBHOOK is not set"
             exit 1
           fi
-          jq -n --rawfile text "$RUNNER_TEMP/message.txt" '{text: $text}' |
-            curl -fsS --retry 3 -X POST -H 'Content-Type: application/json' \
-              --data-binary @- "$SLACK_WEBHOOK"
+          curl -fsS --retry 3 -X POST -H 'Content-Type: application/json' \
+            --data-binary "@$RUNNER_TEMP/payload.json" "$SLACK_WEBHOOK"
